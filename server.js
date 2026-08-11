@@ -1,22 +1,20 @@
 const WebSocket = require('ws');
 const http = require('http');
 
-const server = http.createServer();
+const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('WebSocket server is running');
+});
+
 const wss = new WebSocket.Server({ server });
 
-const rooms = {};
-
 wss.on('connection', (ws, req) => {
-    const url = new URL(req.url, 'http://localhost');
-    const roomId = url.searchParams.get('room') || 'default';
-
-    if (!rooms[roomId]) rooms[roomId] = [];
-    rooms[roomId].push(ws);
-
-    console.log(`Client connected to room: ${roomId}`);
+    console.log('Client connected');
 
     ws.on('message', (data) => {
-        rooms[roomId].forEach(client => {
+        console.log('Received message:', data.toString());
+        // Пересылаем всем
+        wss.clients.forEach(client => {
             if (client !== ws && client.readyState === WebSocket.OPEN) {
                 client.send(data.toString());
             }
@@ -24,9 +22,14 @@ wss.on('connection', (ws, req) => {
     });
 
     ws.on('close', () => {
-        rooms[roomId] = rooms[roomId].filter(c => c !== ws);
+        console.log('Client disconnected');
     });
+
+    ws.send(JSON.stringify({ type: 'connected' }));
 });
 
 const PORT = process.env.PORT || 8080;
-server.listen(PORT, () => console.log(`WS running on port ${PORT}`));
+// Самое важное изменение: явно указываем слушать 0.0.0.0
+server.listen(PORT, '0.0.0.0', () => {
+    console.log(`WebSocket server is running on port ${PORT}`);
+});
