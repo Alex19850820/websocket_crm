@@ -12,6 +12,141 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocket.Server({ server });
 
+/**
+ * Presence:
+ *
+ * room -> Map(userId -> {
+ *     userId,
+ *     fullName,
+ *     typing,
+ *     ws
+ * })
+ */
+const presence = new Map();
+
+
+/**
+ * Получить список пользователей комнаты.
+ */
+function getRoomPresence(room) {
+
+    if (!presence.has(room)) {
+        presence.set(room, new Map());
+    }
+
+    return presence.get(room);
+}
+
+
+/**
+ * Отправить событие всем клиентам комнаты.
+ */
+function sendToRoom(room, data) {
+
+    const payload = JSON.stringify(data);
+
+    wss.clients.forEach((client) => {
+
+        if (
+            client.readyState === WebSocket.OPEN &&
+            client.room === room
+        ) {
+            client.send(payload);
+        }
+
+    });
+}
+
+
+/**
+ * Отправить всем клиентам комнаты
+ * актуальное состояние online/typing.
+ */
+function broadcastOnline(room) {
+
+    const usersMap = presence.get(room);
+
+    if (!usersMap) {
+        sendToRoom(room, {
+            type: 'online',
+            room: room,
+            count: 0,
+            users: [],
+            typing: []
+        });
+
+        return;
+    }
+
+    const users = [];
+    const typing = [];
+
+    usersMap.forEach((user) => {
+
+        users.push({
+            id: user.userId,
+            fullName: user.fullName
+        });
+
+        if (user.typing) {
+            typing.push(user.fullName);
+        }
+
+    });
+
+    sendToRoom(room, {
+        type: 'online',
+        room: room,
+        count: users.length,
+        users: users,
+        typing: typing
+    });
+}
+
+
+/**
+ * Удалить пользователя из presence
+ * при закрытии WebSocket-соединения.
+ */
+function removeClientFromPresence(ws) {
+
+    const room = ws.room;
+
+    if (!room) {
+        return;
+    }
+
+    const usersMap = presence.get(room);
+
+    if (!usersMap) {
+        return;
+    }
+
+    const userId = ws.userId;
+
+    if (userId !== null && userId !== undefined) {
+
+        const key = String(userId);
+        const user = usersMap.get(key);
+
+        /*
+         * Удаляем только это соединение.
+         * Если у пользователя открыта другая
+         * вкладка/сессия, она не будет удалена.
+         */
+        if (user && user.ws === ws) {
+            usersMap.delete(key);
+        }
+    }
+
+    if (usersMap.size === 0) {
+        presence.delete(room);
+    }
+
+    broadcastOnline(room);
+}
+
+
 wss.on('connection', (ws, req) => {
 
     const url = new URL(
@@ -22,6 +157,7 @@ wss.on('connection', (ws, req) => {
     const room = url.searchParams.get('room');
 
     ws.room = room || 'global';
+    ws.userId = null;
 
     console.log(
         'Client connected:',
@@ -34,14 +170,24 @@ wss.on('connection', (ws, req) => {
         room: ws.room
     }));
 
+
     ws.on('message', (data) => {
 
         let message;
 
         try {
-            message = JSON.parse(data.toString());
+
+            message = JSON.parse(
+                data.toString()
+            );
+
         } catch (e) {
-            console.error('Invalid WS message:', data.toString());
+
+            console.error(
+                'Invalid WS message:',
+                data.toString()
+            );
+
             return;
         }
 
@@ -52,10 +198,72 @@ wss.on('connection', (ws, req) => {
             ws.room
         );
 
-        /*
-         * Пересылаем только клиентам
-         * из той же комнаты.
+
+        /**
+         * ==========================
+         * PRESENCE
+         * ==========================
          */
+
+        if (message.type === 'presence') {
+
+            if (
+                message.user_id === undefined ||
+                message.user_id === null
+            ) {
+                return;
+            }
+
+            ws.userId = message.user_id;
+
+            const usersMap =
+                getRoomPresence(ws.room);
+
+            const key =
+                String(message.user_id);
+
+            const oldUser =
+                usersMap.get(key);
+
+            const fullName =
+                message.fullName ||
+                message.full_name ||
+                (
+                    oldUser
+                        ? oldUser.fullName
+                        : 'Пользователь ' + message.user_id
+                );
+
+            usersMap.set(key, {
+                userId: message.user_id,
+                fullName: fullName,
+                typing: message.typing === true,
+                ws: ws
+            });
+
+            broadcastOnline(ws.room);
+
+            return;
+        }
+
+
+        /**
+         * ==========================
+         * ОСТАЛЬНЫЕ СОБЫТИЯ
+         * ==========================
+         *
+         * message
+         * message_read
+         * incoming_call
+         * call_accepted
+         * call_rejected
+         * call_ended
+         * offer
+         * answer
+         * ice
+         * hangup
+         */
+
         wss.clients.forEach((client) => {
 
             if (
@@ -63,21 +271,30 @@ wss.on('connection', (ws, req) => {
                 client.readyState === WebSocket.OPEN &&
                 client.room === ws.room
             ) {
-                client.send(JSON.stringify(message));
+
+                client.send(
+                    JSON.stringify(message)
+                );
             }
 
         });
+
     });
+
 
     ws.on('close', () => {
 
         console.log(
             'Client disconnected:',
             'room =',
-            ws.room
+            ws.room,
+            'user =',
+            ws.userId
         );
 
+        removeClientFromPresence(ws);
     });
+
 
     ws.on('error', (error) => {
 
@@ -85,17 +302,22 @@ wss.on('connection', (ws, req) => {
             'WebSocket client error:',
             error
         );
-
     });
 
 });
 
-const PORT = process.env.PORT || 8080;
 
-server.listen(PORT, '0.0.0.0', () => {
+const PORT =
+    process.env.PORT || 8080;
 
-    console.log(
-        `WebSocket server is running on port ${PORT}`
-    );
 
-});
+server.listen(
+    PORT,
+    '0.0.0.0',
+    () => {
+
+        console.log(
+            `WebSocket server is running on port ${PORT}`
+        );
+    }
+);
