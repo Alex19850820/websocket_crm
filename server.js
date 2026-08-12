@@ -79,37 +79,47 @@ const server = http.createServer((req, res) => {
     // POST /broadcast — приём сообщений от PHP
     // =====================
     if (req.method === 'POST' && req.url === '/broadcast') {
-        let body = '';
-        req.on('data', chunk => { body += chunk.toString(); });
-        req.on('end', () => {
-            try {
-                const data = JSON.parse(body);
-                const room = data.room || 'global';
+		let body = '';
+		req.on('data', chunk => { body += chunk.toString(); });
+		req.on('end', () => {
+			try {
+				const data = JSON.parse(body);
+				const room = data.room || 'global';
 
-                console.log('[BROADCAST] room:', room, 'type:', data.type);
+				console.log('[BROADCAST] room:', room, 'type:', data.type);
 
-                // Рассылаем всем клиентам в комнате, КРОМЕ отправителя
-                // (отправитель уже получил свой ответ через AJAX)
-                wss.clients.forEach((client) => {
-                    if (
-                        client.readyState === WebSocket.OPEN &&
-                        client.room === room &&
-                        String(client.userId) !== String(data.message?.user_id)
-                    ) {
-                        client.send(JSON.stringify(data));
-                    }
-                });
+				wss.clients.forEach((client) => {
+					if (
+						client.readyState !== WebSocket.OPEN ||
+						client.room !== room
+					) {
+						return;
+					}
 
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: true }));
-            } catch (e) {
-                console.error('[BROADCAST] Invalid JSON:', e.message);
-                res.writeHead(400);
-                res.end(JSON.stringify({ success: false, error: 'Invalid JSON' }));
-            }
-        });
-        return;
-    }
+					// Определяем id отправителя: берём sender_id, а если его нет — message.user_id
+					const senderId = data.sender_id !== undefined
+						? String(data.sender_id)
+						: String(data.message?.user_id);
+
+					// Если отправитель не определён — шлём всем (старое поведение)
+					if (senderId !== 'undefined' && String(client.userId) === senderId) {
+						return; // не шлём отправителю
+					}
+
+					client.send(JSON.stringify(data));
+				});
+
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({ success: true }));
+			} catch (e) {
+				console.error('[BROADCAST] Invalid JSON:', e.message);
+				res.writeHead(400);
+				res.end(JSON.stringify({ success: false, error: 'Invalid JSON' }));
+			}
+		});
+		return;
+	}
+
 
     // =====================
     // Health check (все остальные GET)
