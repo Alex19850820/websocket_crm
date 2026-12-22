@@ -1,204 +1,129 @@
+'use strict';
+const http = require('node:http');
+const crypto = require('node:crypto');
 const WebSocket = require('ws');
-const http = require('http');
-const { URL } = require('url');
-
-const PORT = process.env.PORT || 8080;
-
-// =====================
-// PRESENCE (room -> Map)
-// =====================
-const presence = new Map();
-
-function getRoomPresence(room) {
-    if (!presence.has(room)) {
-        presence.set(room, new Map());
-    }
-    return presence.get(room);
+const PORT = Number(process.env.PORT || 8080);
+const AUTH = process.env.WS_AUTH_SECRET || '';
+const BROADCAST = process.env.WS_BROADCAST_SECRET || '';
+if (AUTH.length < 32 || BROADCAST.length < 32 || AUTH === BROADCAST) {
+    throw new Error('Configure two distinct WebSocket secrets (at least 32 characters)');
 }
-
-function sendToRoom(room, data) {
-    const payload = JSON.stringify(data);
-    wss.clients.forEach((client) => {
-        if (
-            client.readyState === WebSocket.OPEN &&
-            client.room === room
-        ) {
-            client.send(payload);
+const roomPattern = /^(project|group|user|private|call)_[1-9][0-9]*$/;
+const MAX = 256 * 1024;
+const now = () => Math.floor(Date.now() / 1000);
+function equal(a, b) {
+    const x = Buffer.from(a), y = Buffer.from(b);
+    return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+// Token: base64url(JSON).base64url(HMAC-SHA256(encoded JSON)).
+function verify(token, room) {
+    if (!token || token.length > 4096 || !roomPattern.test(room || '')) throw Error('Unauthorized');
+    const parts = token.split('.');
+    if (parts.length !== 2 || parts.some(p => !/^[A-Za-z0-9_-]+$/.test(p))) throw Error('Unauthorized');
+    const [payload, signature] = parts;
+    const expected = crypto.createHmac('sha256', AUTH).update(payload).digest('base64url');
+    if (!equal(signature, expected)) throw Error('Unauthorized');
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (claims.aud !== 'crm-ws' || claims.room !== room || !Number.isSafeInteger(claims.uid) || claims.uid <= 0 || !Number.isSafeInteger(claims.exp) || claims.exp <= now() || claims.exp > now() + 300 || typeof claims.name !== 'string' || claims.name.length > 255) throw Error('Unauthorized');
+    if (room.startsWith('user_') && room !== `user_${claims.uid}`) throw Error('Unauthorized');
+    if (room.startsWith('call_') && (!['caller', 'receiver'].includes(claims.role) || !Number.isSafeInteger(claims.peer) || claims.peer <= 0 || claims.peer === claims.uid)) throw Error('Unauthorized');
+    return claims;
+}
+function active(ws) { return ws.readyState === WebSocket.OPEN && ws.claims.exp > now(); }
+function send(ws, data) {
+    if (!active(ws)) return;
+    if (ws.bufferedAmount > MAX * 4) return ws.terminate();
+    ws.send(JSON.stringify(data));
+}
+function roomSend(room, data, filter = () => true) {
+    for (const ws of wss.clients) if (ws.room === room && filter(ws)) send(ws, data);
+}
+function presence(room) {
+    if (!/^(project|group)_/.test(room)) return;
+    const users = new Map();
+    for (const ws of wss.clients) {
+        if (!active(ws) || ws.room !== room) continue;
+        const { uid, name } = ws.claims;
+        const old = users.get(uid);
+        users.set(uid, { id: uid, fullName: name, typing: Boolean(old?.typing || ws.typingUntil > Date.now()) });
+    }
+    const list = [...users.values()];
+    roomSend(room, { type: 'online', room, count: list.length, users: list.map(({id, fullName}) => ({id, fullName})), typing: list.filter(u => u.typing).map(u => u.fullName) });
+}
+const server = http.createServer(async (req, res) => {
+    const reply = (status, data) => { res.writeHead(status, {'Content-Type':'application/json'}); res.end(JSON.stringify(data)); };
+    if (req.method === 'GET' && ['/', '/health'].includes(req.url)) return reply(200, {success:true});
+    if (req.method !== 'POST' || req.url !== '/broadcast') return reply(404, {success:false});
+    if (!equal(req.headers.authorization || '', `Bearer ${BROADCAST}`)) return reply(401, {success:false});
+    try {
+        let size = 0; const chunks = [];
+        for await (const chunk of req) {
+            size += chunk.length;
+            if (size > MAX) { req.destroy(); return; }
+            chunks.push(chunk);
         }
-    });
-}
-
-function broadcastOnline(room) {
-    const usersMap = presence.get(room);
-    if (!usersMap) {
-        sendToRoom(room, { type: 'online', room, count: 0, users: [], typing: [] });
-        return;
-    }
-    const users = [];
-    const typing = [];
-    usersMap.forEach((user) => {
-        users.push({ id: user.userId, fullName: user.fullName });
-        if (user.typing) typing.push(user.fullName);
-    });
-    sendToRoom(room, { type: 'online', room, count: users.length, users, typing });
-}
-
-function removeClientFromPresence(ws) {
-    const room = ws.room;
-    if (!room) return;
-    const usersMap = presence.get(room);
-    if (!usersMap) return;
-    const userId = ws.userId;
-    if (userId !== null && userId !== undefined) {
-        const key = String(userId);
-        const user = usersMap.get(key);
-        if (user && user.ws === ws) {
-            usersMap.delete(key);
+        const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!data || !roomPattern.test(data.room || '') || !['message','private_message','notification','announcement','incoming_call','call_accepted','call_rejected','call_ended','refresh'].includes(data.type)) return reply(400, {success:false});
+        // Only invalidation events leave the server; clients fetch authorized data from Yii2.
+        roomSend(data.room, {type:'refresh', room:data.room, event:data.type});
+        reply(200, {success:true});
+    } catch { if (!res.headersSent && !res.destroyed) reply(400, {success:false}); }
+});
+server.requestTimeout = 15000;
+const wss = new WebSocket.Server({noServer:true, maxPayload:MAX, perMessageDeflate:false});
+server.on('upgrade', (req, socket, head) => {
+    try {
+        const url = new URL(req.url, 'http://localhost');
+        const room = url.searchParams.get('room');
+        const claims = verify(url.searchParams.get('token'), room);
+        wss.handleUpgrade(req, socket, head, ws => { ws.room = room; ws.claims = claims; wss.emit('connection', ws); });
+    } catch { socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); }
+});
+wss.on('connection', ws => {
+    ws.alive = true; ws.typingUntil = 0; ws.windowStart = Date.now(); ws.events = 0;
+    ws.on('error', () => ws.terminate());
+    ws.on('pong', () => { ws.alive = true; });
+    send(ws, {type:'connected', room:ws.room});
+    presence(ws.room);
+    ws.on('message', (raw, binary) => {
+        if (!active(ws)) return ws.close(4001, 'Token expired');
+        if (Date.now() - ws.windowStart >= 10000) { ws.windowStart = Date.now(); ws.events = 0; }
+        if (++ws.events > 150) return ws.close(1008, 'Rate limit');
+        if (binary) return ws.close(1003, 'Text required');
+        let data; try { data = JSON.parse(raw.toString()); } catch { return; }
+        if (!data || typeof data !== 'object') return;
+        if (data.type === 'presence' && /^(project|group)_/.test(ws.room)) {
+            ws.typingUntil = data.typing === true ? Date.now() + 15000 : 0;
+            presence(ws.room);
+            return;
         }
-    }
-    if (usersMap.size === 0) presence.delete(room);
-    broadcastOnline(room);
-}
-
-// =====================
-// HTTP + WS сервер
-// =====================
-const server = http.createServer((req, res) => {
-    // CORS
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-    if (req.method === 'OPTIONS') {
-        res.writeHead(204);
-        res.end();
-        return;
-    }
-
-    // =====================
-    // POST /broadcast — приём сообщений от PHP
-    // =====================
-    if (req.method === 'POST' && req.url === '/broadcast') {
-		let body = '';
-		req.on('data', chunk => { body += chunk.toString(); });
-		req.on('end', () => {
-			try {
-				const data = JSON.parse(body);
-				const room = data.room || 'global';
-
-				console.log('[BROADCAST] room:', room, 'type:', data.type);
-
-				wss.clients.forEach((client) => {
-					if (
-						client.readyState !== WebSocket.OPEN ||
-						client.room !== room
-					) {
-						return;
-					}
-
-					// Определяем id отправителя: берём sender_id, а если его нет — message.user_id
-					const senderId = data.sender_id !== undefined
-						? String(data.sender_id)
-						: String(data.message?.user_id);
-
-					// Если отправитель не определён — шлём всем (старое поведение)
-					if (senderId !== 'undefined' && String(client.userId) === senderId) {
-						return; // не шлём отправителю
-					}
-
-					client.send(JSON.stringify(data));
-				});
-
-				res.writeHead(200, { 'Content-Type': 'application/json' });
-				res.end(JSON.stringify({ success: true }));
-			} catch (e) {
-				console.error('[BROADCAST] Invalid JSON:', e.message);
-				res.writeHead(400);
-				res.end(JSON.stringify({ success: false, error: 'Invalid JSON' }));
+        // Chat messages must be persisted by Yii2, never relayed from browsers.
+        if (!ws.room.startsWith('call_') || !['offer','answer','ice','hangup'].includes(data.type)) return;
+        if (data.type === 'offer' && ws.claims.role !== 'caller') return;
+        if (data.type === 'answer' && ws.claims.role !== 'receiver') return;
+        const callId = Number(ws.room.slice(5));
+        const event = {type:data.type, call_id:callId, sender_id:ws.claims.uid, sender_role:ws.claims.role};
+        if (['offer','answer'].includes(data.type)) event.sdp = data.sdp;
+        if (data.type === 'ice') event.candidate = data.candidate;
+        roomSend(ws.room, event, peer => peer.claims.uid === ws.claims.peer && peer.claims.peer === ws.claims.uid);
+    });
+    ws.on('close', () => presence(ws.room));
+});
+const timer = setInterval(() => {
+    const rooms = new Set();
+    for (const ws of wss.clients) {
+        if (ws.claims.exp <= now()) {
+			if (ws.readyState === WebSocket.OPEN) {
+				ws.close(4001, 'Token expired');
 			}
-		});
-		return;
-	}
-
-
-    // =====================
-    // Health check (все остальные GET)
-    // =====================
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('WebSocket server is running');
-});
-
-const wss = new WebSocket.Server({ server });
-
-// =====================
-// WebSocket-подключения
-// =====================
-wss.on('connection', (ws, req) => {
-    const urlObj = new URL(req.url, `http://${req.headers.host}`);
-    const room = urlObj.searchParams.get('room');
-
-    ws.room = room || 'global';
-    ws.userId = null;
-
-    console.log('[WS] connected room:', ws.room);
-
-    ws.send(JSON.stringify({ type: 'connected', room: ws.room }));
-
-    ws.on('message', (data) => {
-        let message;
-        try {
-            message = JSON.parse(data.toString());
-        } catch (e) {
-            console.error('[WS] invalid message:', data.toString());
-            return;
-        }
-
-        console.log('[WS] type:', message.type, 'room:', ws.room);
-
-        // PRESENCE
-        if (message.type === 'presence') {
-            if (message.user_id === undefined || message.user_id === null) return;
-            ws.userId = message.user_id;
-            const usersMap = getRoomPresence(ws.room);
-            const key = String(message.user_id);
-            const oldUser = usersMap.get(key);
-            const fullName = message.fullName || message.full_name ||
-                (oldUser ? oldUser.fullName : 'Пользователь ' + message.user_id);
-            usersMap.set(key, {
-                userId: message.user_id,
-                fullName: fullName,
-                typing: message.typing === true,
-                ws: ws
-            });
-            broadcastOnline(ws.room);
-            return;
-        }
-
-        // Все остальные сообщения — ретранслируем в комнату
-        wss.clients.forEach((client) => {
-            if (
-                client !== ws &&
-                client.readyState === WebSocket.OPEN &&
-                client.room === ws.room
-            ) {
-                client.send(JSON.stringify(message));
-            }
-        });
-    });
-
-    ws.on('close', () => {
-        console.log('[WS] disconnected room:', ws.room, 'user:', ws.userId);
-        removeClientFromPresence(ws);
-    });
-
-    ws.on('error', (error) => {
-        console.error('[WS] error:', error.message);
-    });
-});
-
-// =====================
-// Запуск
-// =====================
-server.listen(PORT, '0.0.0.0', () => {
-    console.log(`WebSocket server running on port ${PORT}`);
-});
+			continue;
+		}
+        if (ws.typingUntil && ws.typingUntil <= Date.now()) { ws.typingUntil = 0; rooms.add(ws.room); }
+    }
+    for (const room of rooms) presence(room);
+}, 1000);
+const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) { if (!ws.alive) { ws.terminate(); continue; } ws.alive = false; ws.ping(); }
+}, 30000);
+server.on('close', () => { clearInterval(timer); clearInterval(heartbeat); });
+server.listen(PORT, '0.0.0.0', () => console.log(`WebSocket server running on port ${PORT}`));
