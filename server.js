@@ -49,24 +49,87 @@ function presence(room) {
     }
     const list = [...users.values()];
     roomSend(room, { type: 'online', room, count: list.length, users: list.map(({id, fullName}) => ({id, fullName})), typing: list.filter(u => u.typing).map(u => u.fullName) });
-}
-const server = http.createServer(async (req, res) => {
-    const reply = (status, data) => { res.writeHead(status, {'Content-Type':'application/json'}); res.end(JSON.stringify(data)); };
-    if (req.method === 'GET' && ['/', '/health'].includes(req.url)) return reply(200, {success:true});
-    if (req.method !== 'POST' || req.url !== '/broadcast') return reply(404, {success:false});
-    if (!equal(req.headers.authorization || '', `Bearer ${BROADCAST}`)) return reply(401, {success:false});
-    try {
-        let size = 0; const chunks = [];
-        for await (const chunk of req) {
-            size += chunk.length;
-            if (size > MAX) { req.destroy(); return; }
-            chunks.push(chunk);
-        }
-        const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        if (!data || !roomPattern.test(data.room || '') || !['message','private_message','notification','announcement','incoming_call','call_accepted','call_rejected','call_ended','refresh'].includes(data.type)) return reply(400, {success:false});
-        // Only invalidation events leave the server; clients fetch authorized data from Yii2.
-        roomSend(data.room, {type:'refresh', room:data.room, event:data.type});
-        reply(200, {success:true});
+	}
+	const server = http.createServer(async (req, res) => {
+		const reply = (status, data) => { res.writeHead(status, {'Content-Type':'application/json'}); res.end(JSON.stringify(data)); };
+		if (req.method === 'GET' && ['/', '/health'].includes(req.url)) return reply(200, {success:true});
+		if (req.method !== 'POST' || req.url !== '/broadcast') return reply(404, {success:false});
+		if (!equal(req.headers.authorization || '', `Bearer ${BROADCAST}`)) return reply(401, {success:false});
+	try {
+		let size = 0; const chunks = [];
+		for await (const chunk of req) {
+			size += chunk.length;
+			if (size > MAX) { req.destroy(); return; }
+			chunks.push(chunk);
+		}
+		const data = JSON.parse(
+			Buffer.concat(chunks).toString('utf8')
+		);
+
+		const allowedEvents = [
+			'message',
+			'private_message',
+			'notification',
+			'announcement',
+			'incoming_call',
+			'call_accepted',
+			'call_rejected',
+			'call_ended',
+			'refresh'
+		];
+
+		if (
+			!data ||
+			typeof data !== 'object' ||
+			!allowedEvents.includes(data.type)
+		) {
+			return reply(400, {success: false});
+		}
+
+		// Поддерживаем старый формат room
+		// и новый пакетный формат rooms.
+		const requestedRooms = Array.isArray(data.rooms)
+			? data.rooms
+			: [data.room];
+
+		if (
+			requestedRooms.length === 0 ||
+			requestedRooms.length > 1000 ||
+			requestedRooms.some(room =>
+				typeof room !== 'string' ||
+				!roomPattern.test(room)
+			)
+		) {
+			return reply(400, {success: false});
+		}
+
+		// Исключаем повторяющиеся комнаты.
+		const rooms = new Set(requestedRooms);
+
+		let connections = 0;
+
+		// Один проход по всем подключённым клиентам.
+		for (const ws of wss.clients) {
+
+			if (!active(ws) || !rooms.has(ws.room)) {
+				continue;
+			}
+
+			send(ws, {
+				type: 'refresh',
+				room: ws.room,
+				event: data.type
+			});
+
+			connections++;
+		}
+
+		return reply(200, {
+			success: true,
+			rooms: rooms.size,
+			connections: connections
+		});
+
     } catch { if (!res.headersSent && !res.destroyed) reply(400, {success:false}); }
 });
 server.requestTimeout = 15000;
